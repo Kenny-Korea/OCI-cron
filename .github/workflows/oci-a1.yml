@@ -1,0 +1,100 @@
+name: OCI A1 Auto Retry
+
+on:
+  schedule:
+    # 10분마다 실행 (내부에서 8분 동안 1분 간격으로 반복 시도)
+    - cron: '*/10 * * * *'
+  workflow_dispatch: # 수동 테스트 버튼 활성화
+
+permissions:
+  actions: write # 성공 시 워크플로우 자동 비활성화용
+
+concurrency:
+  group: oci-a1-retry
+  cancel-in-progress: false # 실행 중인 작업이 겹치지 않도록 대기
+
+jobs:
+  retry-apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Install OCI CLI
+        run: |
+          python3 -m venv "$HOME/oci-venv"
+          "$HOME/oci-venv/bin/pip" install --quiet oci-cli
+          echo "$HOME/oci-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Configure OCI CLI
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+        run: |
+          mkdir -p "$HOME/.oci"
+          printf '%s\n' "$OCI_PRIVATE_KEY" > "$HOME/.oci/oci_api_key.pem"
+          chmod 600 "$HOME/.oci/oci_api_key.pem"
+
+          cat <<EOF > "$HOME/.oci/config"
+          [DEFAULT]
+          user=${OCI_USER_OCID}
+          fingerprint=${OCI_FINGERPRINT}
+          tenancy=${OCI_TENANCY_OCID}
+          region=${OCI_REGION}
+          key_file=${HOME}/.oci/oci_api_key.pem
+          EOF
+          chmod 600 "$HOME/.oci/config"
+
+          # 인증 정상 여부 빠른 확인
+          oci os ns get > /dev/null
+          echo "✅ OCI 인증 성공"
+
+      - name: Run Apply Job Loop (up to 8 min)
+        env:
+          OCI_STACK_ID: ${{ secrets.OCI_STACK_ID }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          START_TIME=$(date +%s)
+          ATTEMPT=1
+
+          while true; do
+            ELAPSED=$(( $(date +%s) - START_TIME ))
+            if [ "$ELAPSED" -ge 480 ]; then
+              echo "[$(date)] 8분 경과 — 이번 회차 종료 (다음 스케줄에서 이어서 실행)"
+              break
+            fi
+
+            echo "[$(date)] #${ATTEMPT} A1 인스턴스 생성 시도 중..."
+            JOB_ID=$(oci resource-manager job create-apply-job \
+              --stack-id "$OCI_STACK_ID" \
+              --execution-plan-strategy AUTO_APPROVED \
+              --wait-for-state SUCCEEDED \
+              --wait-for-state FAILED \
+              --query 'data.id' \
+              --raw-output 2>&1) || true
+
+            if [[ "$JOB_ID" != ocid1.ormjob.* ]]; then
+              echo "[$(date)] ⚠️ Job 생성 오류 또는 API 제한: $JOB_ID"
+              sleep 60
+              ATTEMPT=$((ATTEMPT + 1))
+              continue
+            fi
+
+            STATUS=$(oci resource-manager job get \
+              --job-id "$JOB_ID" \
+              --query 'data."lifecycle-state"' \
+              --raw-output)
+
+            echo "[$(date)] 결과: $STATUS"
+
+            if [ "$STATUS" = "SUCCEEDED" ]; then
+              echo "🎉 인스턴스 생성 성공! 워크플로우를 자동으로 비활성화합니다."
+              gh workflow disable "oci-a1.yml" --repo "$GITHUB_REPOSITORY" || true
+              exit 0
+            fi
+
+            ATTEMPT=$((ATTEMPT + 1))
+            sleep 60
+          done
